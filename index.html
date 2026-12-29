@@ -1,0 +1,475 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Doc.Usage</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/mammoth/1.8.0/mammoth.browser.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/pptxgenjs@3.12.0/dist/pptxgen.bundle.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.2/jspdf.umd.min.js"></script>
+<style>
+:root{--bg:#bfffb9;--card:#bfffb9;--ink:#000;--blue:#000;--line:#000}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+main{max-width:760px;margin:auto;padding:24px 16px}
+h1{font-size:2.2rem;margin:0;border-bottom:3px dashed var(--ink);padding-bottom:8px}
+nav{display:flex;gap:4px;margin:20px 0 0}
+button,select,input[type=text]{font:inherit;padding:8px 14px;border:1px solid var(--line);border-radius:4px;background:var(--card);color:var(--ink)}
+button{cursor:pointer}
+nav button{flex:1;border-radius:6px 6px 0 0}
+button.on,#go{background:var(--blue);color:var(--bg);border-color:var(--blue)}
+button:disabled{opacity:.5;cursor:default}
+section{background:var(--card);padding:20px}
+#drop{display:block;border:2px dashed var(--line);padding:28px;text-align:center;cursor:pointer}
+#list{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:10px;margin:16px 0}
+.item{border:1px solid var(--line);padding:8px;font-size:.8rem;cursor:grab;overflow-wrap:anywhere}
+.item canvas{width:100%;border:1px solid var(--line)}
+.item button{padding:2px 10px;margin:4px 2px 0 0}
+#status{min-height:1.5em}
+#results a{display:block;margin:6px 0;color:var(--blue)}
+.mini{aspect-ratio:1/1.41;overflow:hidden;background:#fff;color:#14213d;border:1px solid var(--line);padding:6px;font-size:6px;white-space:pre-wrap;margin-bottom:4px}
+.mini.pptx{aspect-ratio:16/9;font-size:7px}
+h1,button{font-family:"Cormorant Garamond",Georgia,serif}
+h1{text-align:center;font-weight:500}
+button{font-size:1.1rem}
+button,select,input[type=text]{border-width:2px;border-radius:8px}
+#drop{border-color:#000;border-radius:12px}
+.mini{color:#000}
+</style>
+</head>
+<body>
+<main>
+<h1>Doc.Usage</h1>
+<p>Convert, reorder and split PDF, Word and PowerPoint files. Your files stay on your device.</p>
+<nav>
+<button data-m="convert" class="on">Convert</button>
+<button data-m="arrange">Rearrange</button>
+<button data-m="split">Split</button>
+</nav>
+<section>
+<label id="drop">Choose or drop a .pdf, .docx or .pptx file<br><input type="file" id="file" accept=".pdf,.docx,.pptx,.doc,.ppt"></label>
+<p id="hint"></p>
+<div id="options"></div>
+<div id="list"></div>
+<button id="go" disabled>Convert file</button>
+<p id="status" role="status"></p>
+<div id="results"></div>
+</section>
+</main>
+<script>
+pdfjsLib.GlobalWorkerOptions.workerSrc='https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+const $=s=>document.querySelector(s);
+const P='http://schemas.openxmlformats.org/presentationml/2006/main';
+const W='http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+const R='http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+let mode='convert',doc=null,order=[];
+const say=t=>$('#status').textContent=t;
+const xml=s=>new DOMParser().parseFromString(s,'application/xml');
+const str=d=>new XMLSerializer().serializeToString(d);
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+function save(blob,name){
+  const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;a.click();
+  setTimeout(()=>URL.revokeObjectURL(a.href),10000);
+}
+function resolve(from,target){
+  return new URL(target,'http://x/'+from).pathname.slice(1);
+}
+const relsPath=p=>p.replace(/([^/]*)$/,'_rels/$1.rels');
+
+const MIME={pdf:'application/pdf',docx:'application/vnd.openxmlformats-officedocument.wordprocessingml.document',pptx:'application/vnd.openxmlformats-officedocument.presentationml.presentation'};
+
+/* Divide a Word body into pages, using the page breaks saved in the file */
+function paginate(body){
+  const all=n=>[...body.getElementsByTagNameNS(W,n)];
+  const estimate=!all('lastRenderedPageBreak').length;
+  const pages=[[]];let filled=false,lines=0;
+  const brk=()=>{if(filled){pages.push([]);filled=false;lines=0;}};
+  const room=el=>{
+    if(!estimate)return;
+    const n=Math.max(1,Math.ceil(el.textContent.length/90))+15*el.getElementsByTagNameNS(W,'drawing').length;
+    if(lines+n>46)brk();
+    lines+=n;
+  };
+  const isBreak=c=>c.localName==='lastRenderedPageBreak'||(c.localName==='br'&&c.getAttributeNS(W,'type')==='page');
+  const hasBreak=e=>[...e.getElementsByTagNameNS(W,'*')].some(isBreak);
+  const shell=(e,props)=>{const n=e.cloneNode(false);[...e.children].filter(k=>props.includes(k.localName)).forEach(k=>n.appendChild(k.cloneNode(true)));return n;};
+  for(const el of body.children){
+    if(el.localName==='sectPr')continue;
+    if(el.localName==='p'){
+      if(el.getElementsByTagNameNS(W,'pageBreakBefore').length)brk();
+      room(el);
+      let frag=shell(el,['pPr']),split=false;
+      for(const kid of el.children){
+        if(kid.localName==='pPr')continue;
+        if(kid.localName!=='r'){
+          if(hasBreak(kid))brk();
+          frag.appendChild(kid.cloneNode(true));
+          if(kid.textContent.trim())filled=true;
+          continue;
+        }
+        let run=shell(kid,['rPr']),used=false;
+        for(const c of kid.children){
+          if(c.localName==='rPr')continue;
+          if(isBreak(c)){
+            if(filled){
+              if(used)frag.appendChild(run);
+              [...frag.getElementsByTagNameNS(W,'sectPr')].forEach(x=>x.remove());
+              pages.at(-1).push(frag);brk();
+              frag=shell(el,['pPr']);run=shell(kid,['rPr']);used=false;split=true;
+            }
+            continue;
+          }
+          run.appendChild(c.cloneNode(true));used=true;
+          if(['drawing','pict','object'].includes(c.localName)||(c.localName==='t'&&c.textContent.trim()))filled=true;
+        }
+        if(used)frag.appendChild(run);
+      }
+      if(!split||[...frag.children].some(k=>k.localName!=='pPr'))pages.at(-1).push(frag);
+      const sect=el.getElementsByTagNameNS(W,'sectPr')[0];
+      if(sect&&sect.getElementsByTagNameNS(W,'type')[0]?.getAttributeNS(W,'val')!=='continuous')brk();
+    }else if(el.localName==='tbl'){
+      let t=shell(el,['tblPr','tblGrid']),rows=0;
+      for(const tr of el.children){
+        if(tr.localName!=='tr')continue;
+        const before=pages.length;
+        if(hasBreak(tr))brk();
+        room(tr);
+        if(pages.length>before&&rows){pages.at(-2).push(t);t=shell(el,['tblPr','tblGrid']);rows=0;}
+        const row=tr.cloneNode(true);
+        [...row.getElementsByTagNameNS(W,'br')].filter(isBreak).forEach(x=>x.remove());
+        t.appendChild(row);rows++;filled=true;
+      }
+      pages.at(-1).push(t);
+    }else{
+      room(el);pages.at(-1).push(el.cloneNode(true));
+      if(el.textContent.trim())filled=true;
+    }
+  }
+  if(pages.length>1&&!filled)pages.at(-2).push(...pages.pop());
+  return {pages,estimate};
+}
+
+/* ---------- loading ---------- */
+async function load(file){
+  const ext=file.name.split('.').pop().toLowerCase();
+  if(ext==='doc'||ext==='ppt')throw new Error('Old .'+ext+' files can’t be read in a browser. Open it in Office or Google Docs, save as .'+ext+'x, then try again.');
+  if(!['pdf','docx','pptx'].includes(ext))throw new Error('Choose a .pdf, .docx or .pptx file.');
+  const data=await file.arrayBuffer();
+  const d={ext,data,name:file.name.replace(/\.[^.]+$/,''),labels:[]};
+  if(ext==='pdf'){
+    d.pdf=await pdfjsLib.getDocument({data:data.slice(0),isEvalSupported:false}).promise;
+    for(let i=1;i<=d.pdf.numPages;i++)d.labels.push('Page '+i);
+  }else if(ext==='pptx'){
+    const z=await JSZip.loadAsync(data);
+    const pres=xml(await z.file('ppt/presentation.xml').async('string'));
+    const rels=xml(await z.file('ppt/_rels/presentation.xml.rels').async('string'));
+    const map={};for(const r of rels.getElementsByTagName('Relationship'))map[r.getAttribute('Id')]=resolve('ppt/presentation.xml',r.getAttribute('Target'));
+    d.slides=[];
+    for(const s of pres.getElementsByTagNameNS(P,'sldId')){
+      if(!s.hasAttributeNS(R,'id'))continue;
+      const path=map[s.getAttributeNS(R,'id')];
+      const sx=xml(await z.file(path).async('string'));
+      const text=[...sx.getElementsByTagName('a:p')].map(p=>[...p.getElementsByTagName('a:t')].map(t=>t.textContent).join('')).filter(Boolean);
+      d.slides.push({path,text});
+      d.labels.push('Slide '+d.slides.length);
+    }
+  }else{
+    const z=await JSZip.loadAsync(data);
+    const body=xml(await z.file('word/document.xml').async('string')).getElementsByTagNameNS(W,'body')[0];
+    const {pages,estimate}=paginate(body);
+    d.estimate=estimate;
+    d.previews=pages.map(p=>p.map(e=>e.textContent).filter(t=>t.trim()).join('\n').slice(0,400));
+    d.labels=pages.map((_,i)=>'Page '+(i+1));
+  }
+  return d;
+}
+
+/* ---------- build a new file from chosen pages, slides or parts ---------- */
+async function subset(ids){
+  if(doc.ext==='pdf'){
+    const src=await PDFLib.PDFDocument.load(doc.data);
+    const out=await PDFLib.PDFDocument.create();
+    (await out.copyPages(src,ids)).forEach(p=>out.addPage(p));
+    return new Blob([await out.save()],{type:'application/pdf'});
+  }
+  const z=await JSZip.loadAsync(doc.data);
+  if(doc.ext==='docx'){
+    const x=xml(await z.file('word/document.xml').async('string'));
+    const body=x.getElementsByTagNameNS(W,'body')[0],kids=[...body.children];
+    const sect=kids.find(k=>k.localName==='sectPr');
+    const {pages}=paginate(body);
+    kids.forEach(k=>k.remove());
+    ids.forEach((n,at)=>{
+      if(at){
+        const p=x.createElementNS(W,'w:p'),r=x.createElementNS(W,'w:r'),b=x.createElementNS(W,'w:br');
+        b.setAttributeNS(W,'w:type','page');r.appendChild(b);p.appendChild(r);body.appendChild(p);
+      }
+      pages[n].forEach(e=>body.appendChild(e.cloneNode(true)));
+    });
+    // fields cut across pages would corrupt the file, so keep only their visible text
+    for(const tag of ['fldChar','instrText'])[...body.getElementsByTagNameNS(W,tag)].forEach(e=>e.remove());
+    if(sect)body.appendChild(sect);
+    const out=str(x);z.file('word/document.xml',out);
+    const rp='word/_rels/document.xml.rels';
+    const rels=xml(await z.file(rp).async('string'));
+    for(const r of [...rels.getElementsByTagName('Relationship')]){
+      if(/\/image$/.test(r.getAttribute('Type'))&&!out.includes('"'+r.getAttribute('Id')+'"'))r.remove();
+    }
+    z.file(rp,str(rels));
+  }else{
+    const x=xml(await z.file('ppt/presentation.xml').async('string'));
+    const rels=xml(await z.file('ppt/_rels/presentation.xml.rels').async('string'));
+    const list=x.getElementsByTagNameNS(P,'sldIdLst')[0];
+    const items=[...list.children];
+    items.forEach(e=>e.remove());
+    ids.forEach(i=>list.appendChild(items[i]));
+    const gone=items.filter((e,i)=>!ids.includes(i)).map(e=>e.getAttributeNS(R,'id'));
+    for(const r of [...rels.getElementsByTagName('Relationship')])if(gone.includes(r.getAttribute('Id')))r.remove();
+    // sections and custom shows point at old slide order, so drop them
+    for(const e of [...x.getElementsByTagName('*')])
+      if(e.localName==='custShowLst'||(e.localName==='ext'&&e.getElementsByTagNameNS('*','sectionLst').length))e.remove();
+    z.file('ppt/presentation.xml',str(x));
+    z.file('ppt/_rels/presentation.xml.rels',str(rels));
+  }
+  await prune(z);
+  return z.generateAsync({type:'blob',compression:'DEFLATE',mimeType:MIME[doc.ext]});
+}
+/* delete files nothing links to, so removed content doesn't stay inside */
+async function prune(z){
+  const keep=new Set(['[Content_Types].xml']);
+  async function walk(part){
+    const rp=part?relsPath(part):'_rels/.rels';
+    if(!z.file(rp))return;
+    keep.add(rp);
+    const rels=xml(await z.file(rp).async('string'));
+    for(const r of rels.getElementsByTagName('Relationship')){
+      if(r.getAttribute('TargetMode')==='External')continue;
+      const t=decodeURIComponent(resolve(part,r.getAttribute('Target')));
+      if(!keep.has(t)&&z.file(t)){keep.add(t);await walk(t);}
+    }
+  }
+  await walk('');
+  Object.keys(z.files).forEach(f=>{if(!z.files[f].dir&&!keep.has(f))z.remove(f);});
+  const ct=xml(await z.file('[Content_Types].xml').async('string'));
+  for(const o of [...ct.getElementsByTagName('Override')])if(!keep.has(o.getAttribute('PartName').slice(1)))o.remove();
+  z.file('[Content_Types].xml',str(ct));
+}
+
+/* ---------- conversion ---------- */
+async function pageCanvas(n,scale){
+  const page=await doc.pdf.getPage(n),vp=page.getViewport({scale});
+  const c=document.createElement('canvas');c.width=vp.width;c.height=vp.height;
+  await page.render({canvasContext:c.getContext('2d'),viewport:vp}).promise;
+  return c;
+}
+/* returns a list of sections, each a list of {tag,text} */
+async function textSections(){
+  if(doc.ext==='pptx')return doc.slides.map(s=>s.text.map((t,i)=>({tag:i?'p':'h2',text:t})));
+  if(doc.ext==='pdf'){
+    const out=[];
+    for(let n=1;n<=doc.pdf.numPages;n++){
+      const items=(await(await doc.pdf.getPage(n)).getTextContent()).items;
+      const lines=items.map(i=>i.str+(i.hasEOL?'\n':'')).join('').split('\n').filter(l=>l.trim());
+      out.push(lines.map(text=>({tag:'p',text})));
+    }
+    return out;
+  }
+  const html=(await mammoth.convertToHtml({arrayBuffer:doc.data})).value;
+  const out=[[]];
+  for(const el of new DOMParser().parseFromString(html,'text/html').body.children){
+    if(/^H[12]$/.test(el.tagName)&&out.at(-1).length)out.push([]);
+    const rows=el.matches('ul,ol,table')?[...el.querySelectorAll('li,tr')]:[el];
+    rows.forEach(r=>{const text=r.textContent.trim();if(text)out.at(-1).push({tag:/^H/.test(r.tagName)?'h2':'p',text});});
+  }
+  return out;
+}
+async function toPdf(){
+  let html;
+  if(doc.ext==='docx')html=(await mammoth.convertToHtml({arrayBuffer:doc.data})).value;
+  else html=(await textSections()).map(s=>s.map(b=>`<${b.tag}>${esc(b.text)}</${b.tag}>`).join('')||'<p>&nbsp;</p>');
+  const pages=Array.isArray(html)?html:[html];
+  const pdf=new jspdf.jsPDF({unit:'pt',format:'a4'});
+  const box=document.createElement('div');
+  box.style.cssText='position:absolute;left:-9999px;top:0;width:700px;background:#fff;color:#000;font:14px/1.5 sans-serif';
+  document.body.appendChild(box);
+  let y=40,first=true;
+  try{
+    for(const page of pages){
+      if(!first&&y>40){pdf.addPage();y=40;}
+      first=false;box.innerHTML=page;
+      box.querySelectorAll('img').forEach(i=>i.style.maxWidth='100%');
+      box.querySelectorAll('td,th').forEach(c=>c.style.border='1px solid #999');
+      for(const el of [...box.children]){
+        if(!el.offsetHeight)continue;
+        const c=await html2canvas(el,{scale:1.5});
+        let w=el.offsetWidth*515/700,h=c.height*w/c.width;
+        if(h>760){w*=760/h;h=760;}
+        if(y+h>800){pdf.addPage();y=40;}
+        pdf.addImage(c.toDataURL('image/jpeg',.9),'JPEG',40,y,w,h);
+        y+=h+8;
+      }
+    }
+  }finally{box.remove();}
+  return pdf.output('blob');
+}
+async function toDocx(){
+  const secs=await textSections();
+  const body=secs.map((s,n)=>(n?'<w:p><w:r><w:br w:type="page"/></w:r></w:p>':'')+s.map(b=>
+    `<w:p><w:r>${b.tag==='h2'?'<w:rPr><w:b/><w:sz w:val="32"/></w:rPr>':''}<w:t xml:space="preserve">${esc(b.text.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g,''))}</w:t></w:r></w:p>`).join('')).join('');
+  const z=new JSZip();
+  z.file('[Content_Types].xml','<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>');
+  z.file('_rels/.rels',`<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${R}/officeDocument" Target="word/document.xml"/></Relationships>`);
+  z.file('word/document.xml',`<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="${W}"><w:body>${body}</w:body></w:document>`);
+  return z.generateAsync({type:'blob',mimeType:MIME.docx});
+}
+async function toPptx(){
+  const deck=new PptxGenJS();
+  if(doc.ext==='pdf'){
+    const v=(await doc.pdf.getPage(1)).getViewport({scale:1});
+    const W_=10,H=10*v.height/v.width;
+    deck.defineLayout({name:'PDF',width:W_,height:H});deck.layout='PDF';
+    for(let n=1;n<=doc.pdf.numPages;n++){
+      say('Converting page '+n+'…');
+      const c=await pageCanvas(n,2),k=Math.min(W_/c.width,H/c.height);
+      deck.addSlide().addImage({data:c.toDataURL('image/jpeg',.9),w:c.width*k,h:c.height*k,x:(W_-c.width*k)/2,y:(H-c.height*k)/2});
+    }
+  }else{
+    deck.layout='LAYOUT_16x9';
+    for(const sec of await textSections()){
+      const title=sec[0]?.tag==='h2'?sec[0].text:'';
+      const rest=sec.slice(title?1:0).map(b=>b.text);
+      let i=0;
+      do{
+        const slide=deck.addSlide();
+        if(title)slide.addText(title,{x:.5,y:.3,w:9,h:.8,fontSize:26,bold:true,fit:'shrink'});
+        const chunk=[];let len=0;
+        while(i<rest.length&&(!chunk.length||len+rest[i].length<600&&chunk.length<8)){len+=rest[i].length;chunk.push(rest[i++]);}
+        if(chunk.length)slide.addText(chunk.join('\n'),{x:.5,y:1.3,w:9,h:4,fontSize:16,valign:'top',fit:'shrink'});
+      }while(i<rest.length);
+    }
+  }
+  return new Blob([await deck.write({outputType:'blob'})],{type:MIME.pptx});
+}
+
+/* ---------- screen ---------- */
+async function previews(){
+  const current=doc,tiles=[...$('#list').children];
+  for(const el of tiles){
+    const id=+el.dataset.id;let view;
+    if(doc.ext==='pdf')view=await pageCanvas(id+1,.3);
+    else{
+      view=document.createElement('div');view.className='mini '+doc.ext;
+      view.textContent=doc.ext==='docx'?doc.previews[id]:doc.slides[id].text.join('\n').slice(0,200);
+    }
+    if(current!==doc||!el.isConnected)return;
+    el.prepend(view);
+  }
+}
+async function draw(){
+  const list=$('#list'),o=$('#options');list.innerHTML='';o.innerHTML='';$('#results').innerHTML='';
+  $('#go').textContent={convert:'Convert file',arrange:'Save new order',split:'Split file'}[mode];
+  $('#go').disabled=!doc||(mode==='arrange'&&!order.length);
+  $('#hint').textContent='';
+  if(!doc)return;
+  if(mode==='convert'){
+    o.innerHTML='Convert to <select id="to">'+['pdf','docx','pptx'].filter(e=>e!==doc.ext).map(e=>`<option>${e}</option>`).join('')+'</select>';
+    $('#hint').textContent='Conversion is basic: complex layouts, fonts and some images won’t carry over. PDF to PPTX keeps the look, as pictures.';
+    return;
+  }
+  if(doc.ext==='docx')$('#hint').textContent=doc.estimate?'This file has no saved page positions, so page boundaries are estimated. Opening and saving it in Microsoft Word can make them more accurate.':'Pages follow the breaks saved in the file. Previews show text only.';
+  if(mode==='split'){
+    o.innerHTML=`${doc.labels.length} ${doc.ext==='pptx'?'slides':'pages'}. Ranges, one output file each: <input type="text" id="ranges" placeholder="1-3, 4, 5-8"><br><small>Leave blank to get one file per item.</small>`;
+    list.innerHTML=doc.labels.map((l,i)=>`<div class="item" data-id="${i}"><div>${esc(l)}</div></div>`).join('');
+    return previews();
+  }
+  const current=doc;
+  for(const [pos,id] of order.entries()){
+    const el=document.createElement('div');el.className='item';el.draggable=true;el.dataset.id=id;
+    el.innerHTML=`<div>${esc(doc.labels[id])}</div><button aria-label="Move earlier">◀</button><button aria-label="Move later">▶</button><button aria-label="Remove">✕</button>`;
+    const [l,r,x]=el.querySelectorAll('button');
+    l.onclick=()=>move(pos,pos-1);r.onclick=()=>move(pos,pos+1);
+    x.onclick=()=>{order.splice(pos,1);draw();};
+    el.ondragstart=e=>e.dataTransfer.setData('text/plain',pos);
+    el.ondragover=e=>e.preventDefault();
+    el.ondrop=e=>{e.preventDefault();move(+e.dataTransfer.getData('text/plain'),pos);};
+    list.appendChild(el);
+  }
+  return previews();
+}
+function move(a,b){
+  if(b<0||b>=order.length)return;
+  order.splice(b,0,...order.splice(a,1));draw();
+}
+function parseRanges(text,max){
+  if(!text.trim())return [...Array(max).keys()].map(i=>[i]);
+  return text.split(',').map(part=>{
+    const m=part.trim().match(/^(\d+)(?:\s*-\s*(\d+))?$/);
+    const a=+m?.[1],b=+(m?.[2]??m?.[1]);
+    if(!m||a<1||b>max||a>b)throw new Error('Use ranges between 1 and '+max+', like 1-3, 4.');
+    return Array.from({length:b-a+1},(_,i)=>a-1+i);
+  });
+}
+async function run(){
+  $('#go').disabled=true;say('Working…');
+  try{
+    if(mode==='convert'){
+      const to=$('#to').value;
+      save(await({pdf:toPdf,docx:toDocx,pptx:toPptx}[to])(),doc.name+'.'+to);
+    }else if(mode==='arrange'){
+      save(await subset(order),doc.name+'-reordered.'+doc.ext);
+    }else{
+      const groups=parseRanges($('#ranges').value,doc.labels.length),box=$('#results'),base=doc.name,ext=doc.ext;
+      box.innerHTML='';
+      for(const [i,g] of groups.entries()){
+        say('Making file '+(i+1)+' of '+groups.length+'…');
+        const a=document.createElement('a');
+        a.href=URL.createObjectURL(await subset(g));
+        a.download=`${base}-${i+1}.${ext}`;a.textContent='Download '+a.download;
+        box.appendChild(a);a.click();
+        await new Promise(r=>setTimeout(r,600));
+      }
+    }
+    say('Done. Check your downloads.');
+  }catch(e){say('That didn’t work: '+e.message);}
+  $('#go').disabled=false;
+}
+async function open(file){
+  if(!file)return;
+  doc=null;draw();say('Reading file…');
+  try{doc=await load(file);order=doc.labels.map((_,i)=>i);say('');draw();}
+  catch(e){say(e.message);}
+}
+$('#file').onchange=e=>open(e.target.files[0]);
+document.ondragover=e=>e.preventDefault();
+document.ondrop=e=>{e.preventDefault();open(e.dataTransfer.files[0]);};
+$('#go').onclick=run;
+document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{
+  mode=b.dataset.m;
+  document.querySelectorAll('nav button').forEach(x=>x.classList.toggle('on',x===b));
+  say('');draw();
+});
+</script>
+<script>
+/* Android app only: save files through the app, since WebView ignores blob downloads */
+if(window.Android){
+  const blobs=new Map(),make=URL.createObjectURL.bind(URL);
+  URL.createObjectURL=b=>{const u=make(b);blobs.set(u,b);return u;};
+  const send=a=>{
+    const r=new FileReader();
+    r.onload=()=>Android.save(a.download,r.result.split(',')[1]);
+    r.readAsDataURL(blobs.get(a.href));
+  };
+  const click=HTMLAnchorElement.prototype.click;
+  HTMLAnchorElement.prototype.click=function(){blobs.has(this.href)?send(this):click.call(this);};
+  document.addEventListener('click',e=>{
+    const a=e.target.closest('a');
+    if(a&&blobs.has(a.href)){e.preventDefault();send(a);}
+  });
+}
+</script>
+</body>
+</html>
