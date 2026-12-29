@@ -1,0 +1,164 @@
+name: Build APK
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Create the Android project
+        run: |
+          mkdir -p app/src/main/java/com/cuttingtable/app app/src/main/assets/lib
+          cp index.html app/src/main/assets/index.html
+          # app icon
+          mkdir -p app/src/main/res/drawable-nodpi app/src/main/res/mipmap-anydpi-v26 app/src/main/res/values
+          cp icon.png app/src/main/res/drawable-nodpi/ic_fg.png
+          echo '<resources><color name="ic_bg">#bfffb9</color></resources>' > app/src/main/res/values/colors.xml
+          echo '<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android"><background android:drawable="@color/ic_bg"/><foreground android:drawable="@drawable/ic_fg"/></adaptive-icon>' > app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml
+          cd app/src/main/assets
+          # bundle the libraries so the app works offline
+          for url in $(grep -oE "https://(cdnjs\.cloudflare\.com|cdn\.jsdelivr\.net)/[^\"']+\.js" index.html | sort -u); do
+            file="lib/$(basename "$url")"
+            curl -fsSL "$url" -o "$file"
+            sed -i "s|$url|$file|g" index.html
+          done
+          cd "$GITHUB_WORKSPACE"
+
+          cat > settings.gradle <<'END'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          END
+
+          cat > app/build.gradle <<'END'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.cuttingtable.app'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.cuttingtable.app'
+                  minSdk 29
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+          }
+          END
+
+          cat > app/src/main/AndroidManifest.xml <<'END'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application android:label="Doc.Usage" android:icon="@mipmap/ic_launcher"
+                  android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden|uiMode">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          END
+
+          cat > app/src/main/java/com/cuttingtable/app/MainActivity.java <<'END'
+          package com.cuttingtable.app;
+
+          import android.app.Activity;
+          import android.content.ContentValues;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.MediaStore;
+          import android.util.Base64;
+          import android.webkit.*;
+          import android.widget.Toast;
+          import java.io.IOException;
+          import java.io.OutputStream;
+
+          public class MainActivity extends Activity {
+              private ValueCallback<Uri[]> picker;
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  WebView web = new WebView(this);
+                  setContentView(web);
+                  web.getSettings().setJavaScriptEnabled(true);
+                  web.addJavascriptInterface(this, "Android");
+                  web.setWebViewClient(new WebViewClient() {
+                      @Override
+                      public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {
+                          Uri u = r.getUrl();
+                          if (!"app.local".equals(u.getHost())) return null;
+                          try {
+                              String path = u.getPath().substring(1);
+                              String type = path.endsWith(".js") ? "text/javascript" : "text/html";
+                              return new WebResourceResponse(type, "UTF-8", getAssets().open(path));
+                          } catch (IOException e) {
+                              return null;
+                          }
+                      }
+                      @Override
+                      public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
+                          return !"app.local".equals(r.getUrl().getHost());
+                      }
+                  });
+                  web.setWebChromeClient(new WebChromeClient() {
+                      @Override
+                      public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> cb, FileChooserParams p) {
+                          if (picker != null) picker.onReceiveValue(null);
+                          picker = cb;
+                          Intent i = new Intent(Intent.ACTION_GET_CONTENT);
+                          i.addCategory(Intent.CATEGORY_OPENABLE);
+                          i.setType("*/*");
+                          startActivityForResult(i, 1);
+                          return true;
+                      }
+                  });
+                  web.loadUrl("https://app.local/index.html");
+              }
+
+              @Override
+              protected void onActivityResult(int request, int result, Intent data) {
+                  if (request != 1 || picker == null) return;
+                  picker.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(result, data));
+                  picker = null;
+              }
+
+              @JavascriptInterface
+              public void save(String name, String base64) {
+                  String message = "Saved to Downloads: " + name;
+                  try {
+                      ContentValues values = new ContentValues();
+                      values.put(MediaStore.Downloads.DISPLAY_NAME, name);
+                      Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                      try (OutputStream out = getContentResolver().openOutputStream(uri)) {
+                          out.write(Base64.decode(base64, Base64.DEFAULT));
+                      }
+                  } catch (Exception e) {
+                      message = "Could not save " + name;
+                  }
+                  String text = message;
+                  runOnUiThread(() -> Toast.makeText(this, text, Toast.LENGTH_SHORT).show());
+              }
+          }
+          END
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - name: Publish the APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk DocUsage.apk
+          gh release create "build-$GITHUB_RUN_NUMBER" DocUsage.apk --title "Doc.Usage build $GITHUB_RUN_NUMBER" --notes "Android app" --latest
